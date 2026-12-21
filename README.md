@@ -1,91 +1,88 @@
-# 🦉 ORule
+<h1 align="center">🦉 ORule</h1>
+
+<p align="center"><b>Firewall Rule Change Auditor</b><br/>
+nftables · iptables · ip6tables · ufw · baseline · diff · risk scoring · JSONL timeline · tamper detection</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Platform-Linux-0a0c10?style=flat-square"/>
-  <img src="https://img.shields.io/badge/Category-OForensics-blue?style=flat-square"/>
-  <img src="https://img.shields.io/badge/License-Source_by_2027-red?style=flat-square"/>
-  <img src="https://img.shields.io/badge/Part%20of-OwlSec%20Toolkit-7b5ea7?style=flat-square"/>
-  <img src="https://img.shields.io/badge/Version-1.0-cyan?style=flat-square"/>
+  <img src="https://img.shields.io/badge/Platform-Linux-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Category-OForensics-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/License-GPL--3.0-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Python-3.8%2B-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Version-1.0-0a0a0a?style=flat-square&labelColor=b30000"/>
 </p>
 
-> **ORule** — Firewall Rule Change Auditor
+<p align="center"><a href="https://owlsec.org"><b>owlsec.org</b></a></p>
 
 ---
 
-> ⚠️ **AUTHORISED USE ONLY** — Use only on systems you own or have explicit written permission to test. Unauthorised use is illegal.
-
----
+> ⚠️ **AUTHORISED USE ONLY.** Audit only hosts you own or are explicitly
+> permitted to assess. Reading live firewall rules generally requires **root**.
 
 ## 📌 Overview
 
-ORule is a forensics-grade firewall rule change auditor. It captures a baseline of nftables, iptables, ip6tables or ufw rules and diffs the live configuration against it, scoring changes by risk and recording a JSONL timeline. It supports continuous monitoring, tamper detection and syslog export.
+ORule is a **forensics-grade firewall change auditor**. It captures a **baseline**
+of the live ruleset across **nftables**, **iptables**, **ip6tables** and **ufw**,
+then **diffs** the current rules against it — detecting adds, deletes, modifies
+and **moves**, scoring each change by **risk**, and flagging **tamper** (baseline
+integrity). Events stream to a **JSONL timeline**; snapshots are rotated and can
+be diffed pairwise; a **high-risk open-port** review flags any/any ACCEPT on
+sensitive ports. Output includes HTML/JSON/text reports and optional **syslog**
+export, run once or continuously. It runs as an interactive console or from the
+CLI with graceful degradation and signal handling.
 
----
+## 💭 Why I built this
+
+Firewalls drift: a temporary `ACCEPT` that never gets removed, a rule quietly
+reordered, a baseline file tampered with. Noticing means capturing a known-good
+snapshot and diffing it meaningfully — across nft/iptables/ufw, with risk
+awareness, not just a text diff. I wanted one auditor that baselines the live
+ruleset, scores what changed and how risky it is, keeps a tamper-evident
+timeline, and can watch continuously.
 
 ## ✨ Features
 
-- Supports nftables, iptables, ip6tables and ufw engines (auto-detected)
-- Baseline creation, refresh and diffing against the live ruleset
-- Risk scoring with a configurable minimum display level
-- Continuous monitoring with a configurable interval and tamper detection
-- JSONL timeline, snapshot rotation and snapshot-to-snapshot diffing
-- CSV/HTML export, syslog forwarding and a high-risk open-port scan
+- **Engines** — nftables, iptables, ip6tables, ufw (auto-detected)
+- **Baseline & diff** — capture, integrity-verified baseline; add/delete/modify/move detection
+- **Risk** — per-change risk scoring (chains, actions, sensitive ports, any/any)
+- **Timeline** — JSONL event log, snapshot rotation, pairwise snapshot diff
+- **Review** — high-risk open-port flagging, baseline summary
+- **Output** — HTML / JSON / text reports, syslog export; one-shot or continuous watch
+- Interactive console TUI and a full non-interactive CLI
 
----
+## 📥 Install
 
-## ⚙️ Requirements
+```bash
+git clone https://github.com/owlsecx/ORule.git
+cd ORule
+pip install .           # installs the `ORule` command
+# or: python3 -m orule
+```
 
-- **Linux**
-- **No Python installation needed** — runs as a standalone executable
-
----
+Pure standard library — no third-party dependencies. Needs **root** to read live
+firewall rules.
 
 ## 🚀 Usage
 
 ```bash
-./ORule --audit
-./ORule --baseline
-./ORule --watch 60 --risk HIGH
-./ORule --help
+sudo ORule --baseline            # capture current rules as the baseline
+sudo ORule --audit               # one-shot diff against the baseline
+sudo ORule --watch 60            # continuous monitor every 60s
+ORule --summary                  # baseline summary + integrity check
+ORule --high-risk                # flag any/any ACCEPT on sensitive ports
+sudo ORule                       # interactive console
 ```
 
----
+## 🗂️ Project layout
+
+A Python package (`orule/`): `colours`, `logging_setup`, `banner_help`, `ui`,
+`constants`, `sysutil`, `hashing`, `engines`, `risk`, `baseline`, `diff`,
+`report`, `audit`, `prompts`, `modules`, `snapshots`, `menu`, `cli` and
+`entry_point`.
 
 ## 📦 Part of OwlSec Toolkit
 
-This tool is part of the **OwlSec** suite — a collection of 275+ security and privacy tools.
-
-🔗 [owlsec.org](https://owlsec.org)
-
----
+275+ original security and privacy tools — [owlsec.org](https://owlsec.org).
 
 ## ©️ License
 
-© 2026 Owlsec LLC. All rights reserved — source will be published by 1 January 2027.
-
-*Tools are distributed as pre-built executables until their source is published, by 1 January 2027 at the latest.*
-
----
-
-## 🔍 Verification & Transparency
-
-This tool is a pre-built executable until its source is published. These files let you see exactly what is inside it,
-without the source:
-
-- [`SBOM.cdx.json`](SBOM.cdx.json) — CycloneDX inventory: SHA-256 of this
-  binary, bundled CPython version, and every bundled library with its exact
-  version and license. Feed it to Grype, Trivy or Dependency-Track to audit
-  our dependencies for CVEs yourself.
-- [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) — the full license text
-  of every third-party component, extracted from this binary.
-
-**No telemetry, no analytics, no licence check-in.** This tool does not phone
-home. Verify that claim yourself:
-
-```bash
-sudo strace -f -e trace=network ./ORule --help   # watch every network call
-firejail --net=none ./ORule --help               # deny the network entirely
-```
-
-Release signing, GPL compliance and vulnerability reporting:
-[**TRUST.md**](https://github.com/owlsecx/owl-os/blob/main/TRUST.md)
+© 2026 Khaled.s.Haddad / Owlsec LLC — [GNU GPL-3.0](LICENSE).

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orule"
+version = "1.0"
+description = "Firewall rule change auditor — forensics-grade monitoring and diffing across nftables, iptables, ip6tables and ufw: baseline capture, change diffing with risk scoring, move/modify and tamper detection, a JSONL timeline, snapshot rotation, high-risk open-port review, syslog export and HTML/JSON/text reports"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "GPL-3.0" }
+authors = [{ name = "khaled.s.haddad" }]
+keywords = ["firewall", "nftables", "iptables", "ufw", "audit", "forensics", "baseline", "change-detection", "owlsec"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+    "Topic :: System :: Networking :: Firewalls",
+]
+
+[project.urls]
+Homepage = "https://owlsec.org"
+
+[project.scripts]
+ORule = "orule.entry_point:main"
+
+[tool.setuptools]
+packages = ["orule"]

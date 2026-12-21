@@ -1,0 +1,13 @@
+#!/usr/bin/env xdg-open
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ORule
+GenericName=Link ORule
+Comment=Firewall rule change auditor and diff engine — nft/iptables/ufw
+Exec=x-terminal-emulator -e bash -c "sudo /usr/bin/ORule; echo; read -n1 -s -r -p 'Press any key to close...'"
+Icon=/usr/share/icons/Owl.png
+Terminal=false
+Categories=OForensics;
+Keywords=ORule;owlsec;security;forensics;firewall;
+StartupNotify=true

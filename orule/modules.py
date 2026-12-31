@@ -1,21 +1,17 @@
 from __future__ import annotations
 
-import json
 import os
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List
 
-from .audit import AuditConfig, audit_once, show_baseline_summary
+from .audit import AuditConfig, audit_once, create_baseline, show_baseline_summary
 from .banner_help import banner
-from .baseline import build_snapshot, save_baseline
+from .baseline import BadBaseline
 from .colours import C, color
 from .constants import DEFAULT_BASELINE, DEFAULT_LOG_JSONL, DEFAULT_MAX_SNAPS, DEFAULT_SNAP_DIR
-from .engines import pick_engine
-from .logging_setup import _logger
 from .prompts import _build_cfg_from_prompts, _prompt, _prompt_bool, _prompt_engine, _prompt_int, _require_root
-from .report import export_report
+from .report import export_report, read_events
 from .sysutil import abs_path, rotate_snapshots
 from .ui import clear, err, nfo, now_str, ok, print_header, row, section, warn
 
@@ -35,9 +31,8 @@ def module_single_audit() -> None:
             section("Log Files")
             row("Text log",  cfg.log_text)
             row("JSONL log", cfg.log_jsonl)
-    except Exception as ex:
+    except (RuntimeError, OSError, BadBaseline) as ex:
         err(f"Audit failed: {ex}")
-        _logger.exception("audit_once failed")
 
 # ─── Module: Continuous ──────────────────────────────────────
 def module_continuous() -> None:
@@ -61,9 +56,8 @@ def module_continuous() -> None:
             print(color(f"  ─── {ts} ──────────────────────────────────", C.DIM))
             try:
                 audit_once(cfg)
-            except Exception as ex:
+            except (RuntimeError, OSError, BadBaseline) as ex:
                 err(f"Audit error: {ex}")
-                _logger.exception("audit_once error in continuous mode")
             time.sleep(max(1, cfg.interval))
     except KeyboardInterrupt:
         print()
@@ -77,20 +71,13 @@ def module_create_baseline() -> None:
     print()
     _require_root()
 
-    engine_pref = _prompt_engine()
     cfg = AuditConfig()
-    cfg.engine_pref = engine_pref
-
+    cfg.engine_pref = _prompt_engine()
     print()
     try:
-        engine   = pick_engine(engine_pref)
-        snapshot = build_snapshot(engine)
-        save_baseline(cfg.baseline_path, engine, snapshot)
-        total = len(snapshot["rules"])
-        ok(f"Baseline created — {total} rule(s) → {cfg.baseline_path}")
-    except Exception as ex:
+        ok(f"Baseline created — {create_baseline(cfg)} rule(s) → {cfg.baseline_path}")
+    except (RuntimeError, OSError) as ex:
         err(f"Failed: {ex}")
-        _logger.exception("create_baseline failed")
 
 # ─── Module: Reset Baseline ──────────────────────────────────
 def module_reset_baseline() -> None:
@@ -120,7 +107,10 @@ def module_view_baseline() -> None:
     print_header("Baseline Summary")
     print()
     cfg = AuditConfig()
-    show_baseline_summary(cfg)
+    try:
+        show_baseline_summary(cfg)
+    except BadBaseline as ex:
+        err(str(ex))
 
 # ─── Module: Export Report ───────────────────────────────────
 def module_export_report() -> None:
@@ -134,17 +124,8 @@ def module_export_report() -> None:
         warn(f"No JSONL log found at {jsonl_path}. Run an audit first.")
         return
 
-    # Load events from JSONL
-    events: List[Dict[str, Any]] = []
     try:
-        with open(jsonl_path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        events.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        pass
+        events = read_events(jsonl_path)
     except OSError as ex:
         err(f"Cannot read {jsonl_path}: {ex}")
         return
@@ -154,22 +135,23 @@ def module_export_report() -> None:
     print(color("  ┌─ Export Format", C.YELLOW + C.BOLD))
     for num, fmt, desc in [("1", "csv",  "comma-separated, spreadsheet-ready"),
                            ("2", "text", "human-readable plain text"),
-                           ("3", "jsonl","re-export as JSONL")]:
+                           ("3", "jsonl","re-export as JSONL"),
+                           ("4", "html", "self-contained page")]:
         print("  " + color("│", C.YELLOW) + "  " +
               color(f"[{num}]", C.CYAN) + "  " +
               color(fmt.ljust(8), C.WHITE) +
               color("─ " + desc, C.DIM))
     print()
     raw = _prompt("Select format", "1")
-    fmt_map = {"1": "csv", "2": "text", "3": "jsonl",
+    fmt_map = {"1": "csv", "2": "text", "3": "jsonl", "4": "html", "html": "html",
                "csv": "csv", "text": "text", "jsonl": "jsonl"}
     fmt     = fmt_map.get(raw.lower(), "csv")
-    default_out = abs_path(f"orule_export.{fmt}")
+    default_out = os.path.join(os.getcwd(), f"orule_export.{'txt' if fmt == 'text' else fmt}")
     out_path    = _prompt("Output file", default_out)
 
     try:
         export_report(events, fmt, out_path)
-    except Exception as ex:
+    except (OSError, ValueError) as ex:
         err(f"Export failed: {ex}")
 
 # ─── Module: Snapshot Management ─────────────────────────────

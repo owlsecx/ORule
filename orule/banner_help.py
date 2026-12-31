@@ -11,7 +11,7 @@ def banner() -> None:
  ╚██████╔╝██║  ██║╚██████╔╝███████╗███████╗
   ╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚══════╝
 """, C.CYAN))
-    print(color("      Firewall Rule Change Auditor  v1.0", C.MAGENTA))
+    print(color("      Firewall Rule Change Auditor  v2.0.0", C.MAGENTA))
     print(color("  nftables · iptables · ip6tables · ufw · Baseline · Diff · Risk Score", C.WHITE))
     print()
     print(color("  Developer : ", C.DIM + C.WHITE) + color("khaled.s.haddad", C.CYAN) +
@@ -39,44 +39,52 @@ def show_help() -> None:
             "[3] Create Baseline — force-create fresh baseline",
             "[4] Reset Baseline  — delete existing baseline",
             "[5] View Baseline   — show current baseline summary",
-            "[6] Export Report   — export JSONL/CSV/plain summary",
+            "[6] Export Report   — event log as CSV/text/JSONL/HTML",
             "[7] Snapshot Mgmt   — list/prune snapshot archive",
+            "[8] Diff Snapshots  — compare two snapshot files",
+            "[9] High-Risk Ports — ports everybody can reach",
         ]),
         ("DETECTION", [
             "ADD    — new rule appeared since baseline",
             "REMOVE — rule was deleted",
             "MODIFY — rule fields changed (field-level diff)",
             "MOVE   — rule reordered within chain",
+            "The default policy of a chain counts as a rule.",
         ]),
         ("RISK SCORING  (0–100)", [
-            "Chain:  INPUT+30  FORWARD+40  DOCKER-USER+35",
-            "Table:  nat/mangle/raw/security  +25",
-            "Action: ACCEPT+20  DROP-10  REJECT-5",
-            "Inbound ACCEPT any-source  +45",
-            "Sensitive port ACCEPT  +30",
-            "Event:  MODIFY+15  ADD+10  MOVE+8  REMOVE-5",
+            "Allow: incoming/forwarded 40, outgoing 10",
+            "any source +20, all ports +25, sensitive port +20",
+            "loopback and answers to own connections: 5",
+            "A blocking rule removed or changed: 65",
+            "Policy set to accept: 85   Redirection: 60",
+            "Tables nat/mangle/raw/security +25   MOVE: 35-45",
             "Critical≥80  High≥60  Medium≥40  Low<40",
         ]),
         ("ENGINES", [
-            "auto      — nftables preferred, iptables fallback",
+            "auto      — the one of the baseline, else nftables,",
+            "            then iptables together with ip6tables",
             "nft       — force nftables (requires root + nft)",
             "iptables  — force iptables (requires root + iptables-save)",
             "ip6tables — force ip6tables (IPv6 rules)",
             "ufw       — force UFW (status verbose)",
         ]),
         ("CLI USAGE", [
-            "sudo python3 ORule.py                 — interactive menu",
-            "sudo python3 ORule.py --audit         — single audit",
-            "sudo python3 ORule.py --watch 60      — continuous, 60s",
-            "sudo python3 ORule.py --baseline      — create baseline",
-            "sudo python3 ORule.py --engine nft    — force engine",
-            "sudo python3 ORule.py --risk HIGH     — filter by risk",
-            "sudo python3 ORule.py --dry-run       — no writes",
-            "sudo python3 ORule.py --export csv    — export report",
-            "sudo python3 ORule.py --syslog        — log to syslog",
-            "sudo python3 ORule.py --verbose       — debug output",
+            "sudo ORule                    — interactive menu",
+            "sudo ORule --audit            — single audit",
+            "sudo ORule --watch 60         — continuous, 60s",
+            "sudo ORule --baseline         — create baseline",
+            "sudo ORule --engine nft       — force engine",
+            "sudo ORule --risk HIGH        — filter by risk",
+            "sudo ORule --dry-run          — no writes",
+            "sudo ORule --audit --export html:/tmp/r.html",
+            "sudo ORule --syslog           — log to syslog",
+            "sudo ORule --high-risk        — ports open to everybody",
+            "ORule --diff-snaps A B        — compare two snapshots",
+            "ORule --html FILE             — page of all events",
+            "Exit: 0 nothing, 2 changes or exposures, 1 error",
+            "sudo ORule --verbose          — debug output",
         ]),
-        ("OUTPUT FILES", [
+        ("OUTPUT FILES  (/var/lib/orule, or --dir DIR)", [
             "orule_baseline.json   — current baseline snapshot",
             "orule_changes.log     — compact text log",
             "orule_changes.jsonl   — full JSONL event timeline",

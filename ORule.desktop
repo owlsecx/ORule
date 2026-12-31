@@ -3,7 +3,7 @@
 Type=Application
 Version=1.0
 Name=ORule
-GenericName=Link ORule
+GenericName=Firewall Rule Change Auditor
 Comment=Firewall rule change auditor and diff engine — nft/iptables/ufw
 Exec=x-terminal-emulator -e bash -c "sudo /usr/bin/ORule; echo; read -n1 -s -r -p 'Press any key to close...'"
 Icon=/usr/share/icons/Owl.png

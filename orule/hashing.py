@@ -5,12 +5,12 @@ from typing import Any, Dict
 
 from .sysutil import sha256_hex
 
-_HASH_EXCLUDE = frozenset({"raw", "hash", "natural_hash", "position", "rule_id"})
+_HASH_EXCLUDE = frozenset({"hash", "natural_hash", "position", "rule_id"})
 _NATURAL_FIELDS = (
     "engine", "table", "chain", "action", "direction",
     "protocol", "src", "dst", "sport", "dport",
     "interface_in", "interface_out", "state", "ctstate",
-    "icmp_type", "comment",
+    "icmp_type", "comment", "family", "text", "policy",
 )
 
 def canonicalize_rule(rule: Dict[str, Any]) -> str:
@@ -33,6 +33,5 @@ def natural_hash(rule: Dict[str, Any]) -> str:
     )
 
 def baseline_integrity_hash(rule_map: Dict[str, Any]) -> str:
-    items = [f"{rid}:{str(rule_map[rid].get('hash', ''))}"
-             for rid in sorted(rule_map.keys())]
-    return sha256_hex("\n".join(items).encode("utf-8"))
+    """Over everything the baseline holds, so that no part can be edited alone."""
+    return sha256_hex(json.dumps(rule_map, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8", "surrogatepass"))

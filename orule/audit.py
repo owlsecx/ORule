@@ -5,14 +5,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict
 
-from .baseline import build_snapshot, load_baseline, save_baseline, verify_baseline_integrity, write_snapshot
+from .baseline import BadBaseline, build_snapshot, load_baseline, save_baseline, verify_baseline_integrity, write_snapshot
 from .colours import C, color
 from .constants import DEFAULT_BASELINE, DEFAULT_LOG_JSONL, DEFAULT_LOG_TEXT, DEFAULT_MAX_SNAPS, DEFAULT_SNAP_DIR, LEVEL_RANK
 from .diff import diff_baseline, emit_events
-from .engines import pick_engine
+from .engines import ENGINES, pick_engine
+from .logging_setup import _logger
 from .report import export_report, print_event
 from .sysutil import abs_path, append_jsonl, append_line, rotate_snapshots
-from .ui import nfo, ok, risk_color, row, section, warn
+from .ui import nfo, ok, row, section, warn
 
 @dataclass
 class AuditConfig:
@@ -32,104 +33,84 @@ class AuditConfig:
     syslog:       bool = False
 
 
-def audit_once(cfg: AuditConfig) -> int:
-    """Run one audit cycle. Returns number of events emitted."""
+def create_baseline(cfg: AuditConfig) -> int:
+    """Number of rules in the new baseline; an older one stays as .old."""
     engine   = pick_engine(cfg.engine_pref)
+    snapshot = build_snapshot(engine)
+    if not cfg.dry_run:
+        p = Path(cfg.baseline_path)
+        if p.exists():
+            p.replace(p.with_suffix(".old.json"))
+        save_baseline(cfg.baseline_path, engine, snapshot)
+    return len(snapshot["rules"])
+
+def audit_once(cfg: AuditConfig) -> int:
+    """Run one audit cycle. Returns the number of changes found."""
     baseline = load_baseline(cfg.baseline_path)
-
-    # Integrity check
-    if baseline.get("meta"):
-        ok_i, exp, comp = verify_baseline_integrity(baseline)
-        if not ok_i:
-            warn("Baseline integrity check FAILED — possible tampering!")
-            nfo(f"Expected : {exp[:32]}…")
-            nfo(f"Computed : {comp[:32]}…")
-            print()
-
+    wanted   = cfg.engine_pref
+    if baseline["meta"]:
+        good, exp, comp = verify_baseline_integrity(baseline)
+        if not good:
+            raise BadBaseline(f"baseline {cfg.baseline_path} was changed after it was written (expected {exp[:16]}…, "
+                              f"found {comp[:16]}…): look into it, then create a new one (--baseline)")
+        used = str(baseline["meta"].get("engine"))
+        if wanted == "auto":
+            wanted = used                       # another tool numbers and writes the same rules differently
+        elif ENGINES[wanted].name != used:
+            raise BadBaseline(f"the baseline was made with {used}; rules of {ENGINES[wanted].name} cannot be compared with it")
+    engine   = pick_engine(wanted)
     snapshot = build_snapshot(engine)
 
     if not cfg.no_snapshots and not cfg.dry_run:
-        try:
-            p = write_snapshot(cfg.snap_dir, snapshot)
-            nfo(f"Snapshot → {p}")
-            deleted = rotate_snapshots(cfg.snap_dir, cfg.max_snaps)
-            if deleted:
-                nfo(f"Rotated {deleted} old snapshot(s).")
-        except Exception as ex:
-            warn(f"Snapshot write failed: {ex}")
+        nfo(f"Snapshot → {write_snapshot(cfg.snap_dir, snapshot)}")
+        deleted = rotate_snapshots(cfg.snap_dir, cfg.max_snaps)
+        if deleted:
+            nfo(f"Rotated {deleted} old snapshot(s).")
 
     # First run → auto-create baseline
-    if not baseline.get("meta") or not baseline.get("rules"):
-        total = len(snapshot["rules"])
-        nfo(f"No baseline found. Creating with {total} rules.")
+    if not baseline["meta"]:
+        nfo(f"No baseline found. Creating with {len(snapshot['rules'])} rules.")
         if not cfg.dry_run:
             save_baseline(cfg.baseline_path, engine, snapshot)
             ok(f"Baseline created → {cfg.baseline_path}")
         return 0
 
-    diff  = diff_baseline(baseline, snapshot)
-    total = (len(diff["added"]) + len(diff["removed"]) +
-             len(diff["modified"]) + len(diff["moved"]))
+    diff   = diff_baseline(baseline, snapshot)
+    events = emit_events(diff, baseline, snapshot)
+    if not events:
+        ok(f"No firewall changes detected. ({diff['unchanged']} rule(s) unchanged)")
 
-    if total == 0:
-        ok(f"No firewall changes detected. "
-           f"({diff.get('unchanged', 0)} rule(s) unchanged)")
-        return 0
-
-    events   = emit_events(diff, baseline, snapshot)
-    min_rank = LEVEL_RANK.get(cfg.min_risk.upper(), 0)
-
-    section(f"Changes Detected  ({total} event(s))")
-    print("  " + color("│", C.YELLOW) + "  " +
-          color("Type".ljust(10), C.DIM) +
-          color("Risk".ljust(12), C.DIM) +
-          color("Score   Bar", C.DIM) + "  " +
-          color("Table/Chain", C.DIM) + "  " +
-          color("Details", C.DIM))
-    print(color("  " + "─" * 72, C.DIM))
-
-    emitted = 0
-    for e in events:
-        lvl = str((e.get("risk") or {}).get("level", "LOW")).upper()
-        if LEVEL_RANK.get(lvl, 0) < min_rank:
-            continue
-        print_event(e)
-        emitted += 1
-
-        if not cfg.dry_run:
-            # Text log
-            line = json.dumps({
-                "ts":     e["timestamp"],
-                "type":   e["event_type"],
-                "rid":    e["rule_id"],
-                "risk":   e["risk"],
-                "change": e.get("change"),
-            }, separators=(",", ":"), sort_keys=True, ensure_ascii=False)
-            append_line(cfg.log_text, line)
-            append_jsonl(cfg.log_jsonl, e)
-
-    # Custom export
-    if emitted and cfg.export_fmt and cfg.export_path and not cfg.dry_run:
-        try:
-            export_report(
-                [e for e in events
-                 if LEVEL_RANK.get(str((e.get("risk") or {}).get("level","LOW")).upper(), 0) >= min_rank],
-                cfg.export_fmt,
-                cfg.export_path,
-            )
-        except Exception as ex:
-            warn(f"Export failed: {ex}")
-
+    # everything is recorded; the risk filter is for the screen
     if not cfg.dry_run:
+        for e in events:
+            line = {"ts": e["timestamp"], "type": e["event_type"], "rid": e["rule_id"], "risk": e["risk"], "change": e.get("change")}
+            append_line(cfg.log_text, json.dumps(line, separators=(",", ":"), sort_keys=True, ensure_ascii=False))
+            append_jsonl(cfg.log_jsonl, e)
+    if cfg.syslog:
+        for e in events:
+            _logger.warning("%s %s risk=%s(%d) %s", e["event_type"], e["rule_id"], e["risk"]["level"], e["risk"]["score"], e["rule"].get("text") or "")
+
+    shown = [e for e in events if LEVEL_RANK[e["risk"]["level"]] >= LEVEL_RANK[cfg.min_risk.upper()]]
+    if shown:
+        section(f"Changes Detected  ({len(events)} event(s))")
+        for e in shown:
+            print_event(e)
+    if len(shown) < len(events):
+        print()
+        nfo(f"{len(events) - len(shown)} change(s) below {cfg.min_risk} not shown; the log holds them.")
+    print()
+    if cfg.export_fmt:
+        export_report(events, cfg.export_fmt, cfg.export_path)
+
+    if events and not cfg.dry_run:
         save_baseline(cfg.baseline_path, engine, snapshot)
         ok(f"Baseline updated → {cfg.baseline_path}")
-
-    return emitted
+    return len(events)
 
 def show_baseline_summary(cfg: AuditConfig) -> None:
     baseline = load_baseline(cfg.baseline_path)
     if not baseline.get("meta"):
-        warn("No baseline file found.")
+        warn(f"No baseline at {cfg.baseline_path}")
         return
 
     meta  = baseline["meta"]
@@ -176,7 +157,7 @@ def show_baseline_summary(cfg: AuditConfig) -> None:
     if action_count:
         section("Action Distribution")
         for action, cnt in sorted(action_count.items(), key=lambda x: -x[1]):
-            clr = risk_color("HIGH") if action in ("ACCEPT", "ALLOW") else C.GREEN
+            clr = C.WHITE
             row(action, cnt, val_color=clr)
 
     # Snapshot stats

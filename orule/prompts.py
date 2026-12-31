@@ -11,19 +11,15 @@ from .ui import err, nfo, risk_color
 def _require_root() -> None:
     if not is_root():
         err("Root privileges required to inspect firewall rules.")
-        nfo("Run with: sudo python3 ORule.py")
+        nfo("Run with: sudo ORule")
         sys.exit(1)
 
 def _prompt(label: str, default: str = "") -> str:
     hint = f" [{default}]" if default else ""
-    try:
-        val = input(
-            color("  [»] ", C.YELLOW) +
-            color(f"{label}{hint}: ", C.WHITE)
-        ).strip()
-    except (EOFError, KeyboardInterrupt):
-        print()
-        return default
+    val = input(
+        color("  [»] ", C.YELLOW) +
+        color(f"{label}{hint}: ", C.WHITE)
+    ).strip()
     return val if val else default
 
 def _prompt_int(label: str, default: int) -> int:
@@ -35,14 +31,10 @@ def _prompt_int(label: str, default: int) -> int:
 
 def _prompt_bool(label: str, default: bool = False) -> bool:
     d   = "Y/n" if default else "y/N"
-    try:
-        raw = input(
-            color("  [»] ", C.YELLOW) +
-            color(f"{label} [{d}]: ", C.WHITE)
-        ).strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        print()
-        return default
+    raw = input(
+        color("  [»] ", C.YELLOW) +
+        color(f"{label} [{d}]: ", C.WHITE)
+    ).strip().lower()
     if not raw:
         return default
     return raw in ("y", "yes", "1", "true")
@@ -51,7 +43,7 @@ def _prompt_engine() -> str:
     print()
     print(color("  ┌─ Firewall Engine", C.YELLOW + C.BOLD))
     opts = [
-        ("0", "auto",      "nftables preferred, iptables fallback"),
+        ("0", "auto",      "the one of the baseline, else nftables, then iptables + ip6tables"),
         ("1", "nft",       "force nftables"),
         ("2", "iptables",  "force iptables"),
         ("3", "ip6tables", "force ip6tables (IPv6)"),

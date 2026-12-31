@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from difflib import SequenceMatcher
+from typing import Any, Dict, List, Optional, Tuple
 
 from .risk import risk_score
 from .sysutil import sha256_hex
 from .ui import now_iso
 
 DIFF_FIELDS = [
-    "table", "chain", "position", "action", "direction", "protocol",
+    "table", "chain", "action", "direction", "protocol",
     "src", "dst", "sport", "dport", "interface_in", "interface_out",
-    "state", "ctstate", "icmp_type", "comment",
+    "state", "ctstate", "icmp_type", "comment", "text",
 ]
 
 def _field_diff(before: Dict[str, Any], after: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -19,54 +20,67 @@ def _field_diff(before: Dict[str, Any], after: Dict[str, Any]) -> List[Dict[str,
         if before.get(f) != after.get(f)
     ]
 
+def _chains(rules: Dict[str, Any]) -> Dict[Tuple[str, str, str], List[Tuple[str, Dict[str, Any]]]]:
+    """Rules of every chain in their order."""
+    out: Dict[Tuple[str, str, str], List[Tuple[str, Dict[str, Any]]]] = {}
+    for rid, entry in rules.items():
+        r = entry.get("rule") or {}
+        out.setdefault((str(r.get("family")), str(r.get("table")), str(r.get("chain"))), []).append((rid, r))
+    for items in out.values():
+        items.sort(key=lambda x: int(x[1].get("position") or 0))
+    return out
+
+def _likeness(a: Dict[str, Any], b: Dict[str, Any]) -> int:
+    fields = ("action", "protocol", "src", "dst", "dport", "interface_in", "interface_out", "comment")
+    return sum(1 for f in fields if a.get(f) == b.get(f) and a.get(f) is not None)
+
 def diff_baseline(baseline: Dict[str, Any], snapshot: Dict[str, Any]) -> Dict[str, Any]:
-    base_rules = baseline.get("rules") or {}
-    curr_rules = snapshot.get("rules") or {}
-
-    # Natural-hash maps for move detection
-    base_nat: Dict[str, str] = {}
-    curr_nat: Dict[str, str] = {}
-    for rid, entry in base_rules.items():
-        nh = str(entry.get("natural_hash") or "")
-        if nh:
-            base_nat.setdefault(nh, rid)
-    for rid, entry in curr_rules.items():
-        nh = str(entry.get("natural_hash") or "")
-        if nh:
-            curr_nat.setdefault(nh, rid)
-
-    base_ids = set(base_rules)
-    curr_ids = set(curr_rules)
-
-    added:    List[str]         = sorted(curr_ids - base_ids)
-    removed:  List[str]         = sorted(base_ids - curr_ids)
-    modified: List[Dict]        = []
-    moved:    List[Dict]        = []
-
-    for rid in sorted(base_ids & curr_ids):
-        oh = str(base_rules[rid].get("hash") or "")
-        nh = str(curr_rules[rid].get("hash") or "")
-        if oh != nh:
-            changes = _field_diff(
-                base_rules[rid].get("rule") or {},
-                curr_rules[rid].get("rule") or {},
-            )
-            modified.append({
-                "rule_id":     rid,
-                "before_hash": oh,
-                "after_hash":  nh,
-                "changes":     changes,
-            })
-
-    for nh, old_rid in base_nat.items():
-        if nh in curr_nat and curr_nat[nh] != old_rid:
-            moved.append({
-                "natural_hash": nh,
-                "from_rule_id": old_rid,
-                "to_rule_id":   curr_nat[nh],
-            })
-
-    unchanged = max(0, len(curr_ids) - len(added) - len(modified))
+    """Compares chain by chain and by what the rules say, not by their number:
+    a rule put in first does not change the ones behind it."""
+    old, new = _chains(baseline.get("rules") or {}), _chains(snapshot.get("rules") or {})
+    added:    List[str]  = []
+    removed:  List[str]  = []
+    modified: List[Dict] = []
+    moved:    List[Dict] = []
+    unchanged = 0
+    for key in sorted(old.keys() | new.keys()):
+        a, b = old.get(key, []), new.get(key, [])
+        gone, came = [], []
+        pa = [x for x in a if x[1].get("policy")]
+        pb = [x for x in b if x[1].get("policy")]
+        if pa and pb:                           # the policy of a chain is always compared with itself
+            if pa[0][1].get("natural_hash") == pb[0][1].get("natural_hash"):
+                unchanged += 1
+            else:
+                modified.append(_change(pa[0], pb[0]))
+        else:
+            gone, came = list(pa), list(pb)
+        a, b = ([x for x in part if not x[1].get("policy")] for part in (a, b))
+        match = SequenceMatcher(None, [r.get("natural_hash") for _, r in a], [r.get("natural_hash") for _, r in b], autojunk=False)
+        pairs = []
+        for op, a0, a1, b0, b1 in match.get_opcodes():
+            if op == "equal":
+                unchanged += a1 - a0
+            else:
+                pairs.append((a[a0:a1], b[b0:b1]))
+        for left, _ in pairs:                   # the same rule at another place
+            for x in list(left):
+                y = next((y for _, right in pairs for y in right if y[1].get("natural_hash") == x[1].get("natural_hash")), None)
+                if y:
+                    moved.append({"natural_hash": x[1].get("natural_hash"), "from_rule_id": x[0], "to_rule_id": y[0]})
+                    left.remove(x)
+                    next(right for _, right in pairs if y in right).remove(y)
+        for left, right in pairs:               # a rule that was changed at its place
+            for x in list(left):
+                best = max(right, key=lambda y: _likeness(x[1], y[1]), default=None)
+                if best and _likeness(x[1], best[1]) >= 2:
+                    modified.append(_change(x, best))
+                    left.remove(x)
+                    right.remove(best)
+            gone += left
+            came += right
+        removed += [rid for rid, _ in gone]
+        added   += [rid for rid, _ in came]
     return {
         "added":     added,
         "removed":   removed,
@@ -75,15 +89,16 @@ def diff_baseline(baseline: Dict[str, Any], snapshot: Dict[str, Any]) -> Dict[st
         "unchanged": unchanged,
     }
 
-# ═══════════════════════════════════════════════════════════════
+def _change(x: Tuple[str, Dict[str, Any]], y: Tuple[str, Dict[str, Any]]) -> Dict[str, Any]:
+    return {"rule_id": y[0], "before_id": x[0], "before_hash": x[1].get("hash"), "after_hash": y[1].get("hash"),
+            "before": x[1], "changes": _field_diff(x[1], y[1])}
 #   EVENT SYSTEM
-# ═══════════════════════════════════════════════════════════════
 
 def make_event(etype: str, rid: str, rule: Dict[str, Any],
-               change: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+               change: Optional[Dict[str, Any]] = None, before: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     ts    = now_iso()
     eid   = sha256_hex(f"{ts}|{etype}|{rid}".encode("utf-8"))[:18]
-    level, score, reasons = risk_score(rule, etype)
+    level, score, reasons = risk_score(rule, etype, before)
     return {
         "event_id":   f"evt-{eid}",
         "timestamp":  ts,
@@ -96,28 +111,11 @@ def make_event(etype: str, rid: str, rule: Dict[str, Any],
 
 def emit_events(diff: Dict[str, Any], baseline: Dict[str, Any],
                 snapshot: Dict[str, Any]) -> List[Dict[str, Any]]:
-    base_rules = baseline.get("rules") or {}
-    curr_rules = snapshot.get("rules") or {}
-    events: List[Dict[str, Any]] = []
-
-    for rid in diff["added"]:
-        rule = (curr_rules.get(rid) or {}).get("rule") or {}
-        events.append(make_event("ADD", rid, rule))
-
-    for rid in diff["removed"]:
-        rule = (base_rules.get(rid) or {}).get("rule") or {}
-        events.append(make_event("REMOVE", rid, rule))
-
-    for m in diff["modified"]:
-        rid  = m["rule_id"]
-        rule = (curr_rules.get(rid) or {}).get("rule") or {}
-        events.append(make_event("MODIFY", rid, rule,
-                                 change={"changes": m.get("changes", [])}))
-
-    for mv in diff["moved"]:
-        rid  = mv["to_rule_id"]
-        rule = (curr_rules.get(rid) or {}).get("rule") or {}
-        events.append(make_event("MOVE", rid, rule, change=mv))
-
-    events.sort(key=lambda e: int((e.get("risk") or {}).get("score", 0)), reverse=True)
+    old = {k: v.get("rule") or {} for k, v in (baseline.get("rules") or {}).items()}
+    new = {k: v.get("rule") or {} for k, v in (snapshot.get("rules") or {}).items()}
+    events  = [make_event("ADD", rid, new[rid]) for rid in diff["added"]]
+    events += [make_event("REMOVE", rid, old[rid]) for rid in diff["removed"]]
+    events += [make_event("MODIFY", m["rule_id"], new[m["rule_id"]], change={"changes": m["changes"]}, before=m["before"]) for m in diff["modified"]]
+    events += [make_event("MOVE", m["to_rule_id"], new[m["to_rule_id"]], change=m) for m in diff["moved"]]
+    events.sort(key=lambda e: -e["risk"]["score"])
     return events

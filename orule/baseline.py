@@ -11,19 +11,26 @@ from .logging_setup import _logger
 from .sysutil import atomic_write_json, stable_host_id
 from .ui import now_iso
 
+SCHEMA = 2                                      # how rules are written down
+
+class BadBaseline(Exception):
+    """A baseline that is there and cannot be used; it is never replaced silently."""
+
 def load_baseline(path: str) -> Dict[str, Any]:
-    p = Path(path)
-    if not p.exists():
-        return {"meta": None, "rules": {}}
+    """meta is None if there is no baseline."""
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or not isinstance(data.get("rules"), dict):
-            _logger.warning("Baseline at %s has unexpected format — treating as empty", path)
-            return {"meta": None, "rules": {}}
-        return data
-    except (json.JSONDecodeError, OSError) as ex:
-        _logger.warning("Could not load baseline %s: %s", path, ex)
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {"meta": None, "rules": {}}
+    except OSError as ex:
+        raise BadBaseline(f"baseline {path} cannot be read: {ex.strerror}") from ex
+    except ValueError as ex:
+        raise BadBaseline(f"baseline {path} is damaged: {ex}") from ex
+    if not isinstance(data, dict) or not isinstance(data.get("rules"), dict) or not isinstance(data.get("meta"), dict):
+        raise BadBaseline(f"{path} is no baseline of ORule")
+    if data["meta"].get("schema") != SCHEMA:
+        raise BadBaseline(f"baseline {path} is from an earlier version that read rules differently: create a new one (--baseline)")
+    return data
 
 def verify_baseline_integrity(baseline: Dict[str, Any]) -> Tuple[bool, str, str]:
     meta     = baseline.get("meta") or {}
@@ -37,6 +44,7 @@ def save_baseline(path: str, engine: FirewallEngine, snapshot: Dict[str, Any]) -
     meta = {
         "tool":          APP_NAME,
         "version":       VERSION,
+        "schema":        SCHEMA,
         "engine":        engine.name,
         "created_at":    snapshot["timestamp"],
         "host_id":       stable_host_id(),
@@ -60,7 +68,6 @@ def build_snapshot(engine: FirewallEngine) -> Dict[str, Any]:
     return {"timestamp": now_iso(), "engine": engine.name, "rules": rules_map}
 
 def write_snapshot(snap_dir: str, snapshot: Dict[str, Any]) -> str:
-    Path(snap_dir).mkdir(parents=True, exist_ok=True)
     ts = snapshot["timestamp"].replace(":", "").replace("-", "").replace(".", "")
     fn = f"snapshot_{ts}.json"
     p  = str(Path(snap_dir) / fn)

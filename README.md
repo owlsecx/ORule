@@ -4,14 +4,18 @@
 nftables · iptables · ip6tables · ufw · baseline · diff · risk scoring · JSONL timeline · tamper detection</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Platform-Linux-0a0a0a?style=flat-square&labelColor=b30000" alt="Platform Linux"/>
-  <img src="https://img.shields.io/badge/Category-OForensics-0a0a0a?style=flat-square&labelColor=b30000" alt="Category OForensics"/>
-  <img src="https://img.shields.io/badge/License-GPL--3.0--only-0a0a0a?style=flat-square&labelColor=b30000" alt="License GPL-3.0-only"/>
-  <img src="https://img.shields.io/badge/Python-3.8%2B-0a0a0a?style=flat-square&labelColor=b30000" alt="Python 3.8+"/>
-  <img src="https://img.shields.io/badge/Version-1.0-0a0a0a?style=flat-square&labelColor=b30000" alt="Version 1.0"/>
+  <img src="https://img.shields.io/badge/Platform-Linux-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Category-OForensics-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/License-GPL--3.0--only-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Python-3.8%2B-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/OwlSec-Toolkit-0a0a0a?style=flat-square&labelColor=b30000" alt="OwlSec Toolkit"/>
+  <img src="https://img.shields.io/badge/Version-2.0.0-0a0a0a?style=flat-square&labelColor=b30000"/>
 </p>
 
-<p align="center"><a href="https://owlsec.org"><b>owlsec.org</b></a></p>
+<p align="center">
+  <a href="https://github.com/owlsecx/ORule/releases/tag/v2.0.0"><b>⬇️ Download v2.0.0</b></a> ·
+  <a href="https://owlsec.org"><b>owlsec.org</b></a>
+</p>
 
 ---
 
@@ -41,13 +45,19 @@ timeline, and can watch continuously.
 
 ## ✨ Features
 
-- **Engines** — nftables, iptables, ip6tables, ufw (auto-detected)
-- **Baseline & diff** — capture, integrity-verified baseline; add/delete/modify/move detection
+- **Engines** — nftables, iptables together with ip6tables, ufw (auto-detected; an audit uses the one of the baseline)
+- **Baseline & diff** — capture, integrity-verified baseline; add/delete/modify/move detection by what the rules say, default policies included
 - **Risk** — per-change risk scoring (chains, actions, sensitive ports, any/any)
 - **Timeline** — JSONL event log, snapshot rotation, pairwise snapshot diff
 - **Review** — high-risk open-port flagging, baseline summary
-- **Output** — HTML / JSON / text reports, syslog export; one-shot or continuous watch
+- **Output** — self-contained HTML page, CSV, JSONL and text reports, changes to syslog; one-shot or continuous watch
 - Interactive console TUI and a full non-interactive CLI
+
+## ⚙️ Requirements
+
+- **OS:** Linux (Debian / Owl OS / Ubuntu / Kali / Arch)
+- **Python:** 3.8+
+- **Dependencies:** Python standard library only (no external pip packages required)
 
 ## 📥 Install
 
@@ -67,30 +77,43 @@ firewall rules.
 sudo ORule --baseline            # capture current rules as the baseline
 sudo ORule --audit               # one-shot diff against the baseline
 sudo ORule --watch 60            # continuous monitor every 60s
-ORule --summary                  # baseline summary + integrity check
-ORule --high-risk                # flag any/any ACCEPT on sensitive ports
+sudo ORule --summary                # baseline summary + integrity check
+sudo ORule --high-risk              # flag any/any ACCEPT on sensitive ports
 sudo ORule                       # interactive console
 ```
 
+Baseline, log and snapshots are kept in `/var/lib/orule` (`--dir DIR` for another place).
+An audit that finds changes writes them to the log and makes the present state the new baseline;
+`--dry-run` only shows them. Exit code: 0 no change, 2 changes found, 1 error.
+
+---
 ## 🗂️ Project layout
 
 A Python package (`orule/`): `colours`, `logging_setup`, `banner_help`, `ui`,
 `constants`, `sysutil`, `hashing`, `engines`, `risk`, `baseline`, `diff`,
-`report`, `audit`, `prompts`, `modules`, `snapshots`, `menu`, `cli` and
+`report`, `htmlkit`, `interrupt`, `audit`, `prompts`, `modules`, `snapshots`, `menu`, `cli` and
 `entry_point`.
+
+---
 
 ## 🤝 Feedback and security
 
 Report suspected vulnerabilities privately to **team@owlsec.org**. See the [security policy](https://github.com/owlsecx/owl-os/blob/main/SECURITY.md).
 
-For non-security bugs and suggestions, [open an issue](https://github.com/owlsecx/ORule/issues).
+For non-security bugs and suggestions, [open an issue](https://github.com/owlsecx/ORule/issues). Pull requests are welcome.
 
-See [TRUST.md](https://github.com/owlsecx/owl-os/blob/main/TRUST.md) for release verification and licensing information.
+---
 
 ## 📦 Part of OwlSec Toolkit
 
 This tool is part of the [OwlSec collection](https://github.com/owlsecx/owl-os#tools) of 313 open-source tools. [Owl OS 1.0 Security Core](https://owlsec.org) includes 275+ original tools and 100+ industry-standard tools.
 
+🔗 [owlsec.org](https://owlsec.org)
+
+---
+
 ## ©️ License
 
-© 2026 Khaled.s.Haddad / Owlsec LLC — [GNU General Public License v3.0 only](LICENSE) (SPDX: `GPL-3.0-only`).
+© 2026 Khaled.s.Haddad / Owlsec LLC
+
+Released under the [GNU General Public License v3.0 only](LICENSE) (SPDX: `GPL-3.0-only`).

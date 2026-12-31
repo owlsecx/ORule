@@ -2,15 +2,24 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict, List, Optional, Tuple
+import shlex
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .hashing import natural_hash, rule_hash
-from .sysutil import parse_port_int, run_cmd
+from .sysutil import run_cmd
 
+@dataclass
 class CollectedRule:
     rule_id: str
     rule: Dict[str, Any]
 
+_FIELDS = (
+    "action", "protocol", "src", "dst", "sport", "dport", "interface_in", "interface_out",
+    "state", "ctstate", "icmp_type", "comment",
+)
+
+_HOOKS = {"input": "IN", "prerouting": "IN", "ingress": "IN", "output": "OUT", "postrouting": "OUT", "forward": "FWD"}
 
 class FirewallEngine:
     name: str = "base"
@@ -21,17 +30,64 @@ class FirewallEngine:
     def collect(self) -> List[CollectedRule]:
         raise NotImplementedError(f"{self.__class__.__name__}.collect() not implemented")
 
-    @staticmethod
-    def _direction(chain: str) -> str:
-        c = chain.upper()
-        if c in ("INPUT", "PREROUTING"):
-            return "IN"
-        if c in ("OUTPUT", "POSTROUTING"):
-            return "OUT"
-        return "FWD"
+    def _finish(self, family: str, chains: Dict[Tuple[str, str], List[Dict[str, Any]]],
+                hooks: Dict[Tuple[str, str], str], policies: Dict[Tuple[str, str], str]) -> List[CollectedRule]:
+        """chains: (table, chain) → rules in their order. A chain without a hook of
+        its own gets the direction of the chains that jump to it."""
+        direction: Dict[Tuple[str, str], Set[str]] = {k: {v} for k, v in hooks.items()}
+        todo = list(direction)
+        while todo:
+            key = todo.pop()
+            for rule in chains.get(key, []):
+                kind, _, target = str(rule["action"]).partition(":")
+                other = (key[0], target)
+                if kind in ("JUMP", "GOTO") and target and not direction[key] <= direction.get(other, set()):
+                    direction.setdefault(other, set()).update(direction[key])
+                    todo.append(other)
 
+        collected: List[CollectedRule] = []
+        for key in dict.fromkeys([*policies, *chains]):
+            table, chain = key
+            rules = list(chains.get(key, []))
+            for rule in rules:
+                rule.pop("position", None)
+            if key in policies:                 # what happens to all that no rule matches
+                rules.insert(0, {**dict.fromkeys(_FIELDS), "action": policies[key], "policy": True, "text": f"policy {policies[key].lower()}"})
+            for idx, rule in enumerate(rules, 0 if key in policies else 1):
+                ways = direction.get(key, set())
+                rid  = f"{family}:{table}:{chain}:{'policy' if rule.get('policy') else idx}"
+                rule.update({
+                    "engine": self.name, "family": family, "table": table, "chain": chain,
+                    "direction": ways.copy().pop() if len(ways) == 1 else "IN" if "IN" in ways else "FWD" if ways else "NONE",
+                })
+                rule["position"]     = idx
+                rule["rule_id"]      = rid
+                rule["hash"]         = rule_hash(rule)
+                rule["natural_hash"] = natural_hash(rule)
+                collected.append(CollectedRule(rule_id=rid, rule=rule))
+        return collected
 
-# ─── nftables ────────────────────────────────────────────────
+# ─── nftables ──
+def _nft_text(value: Any) -> str:
+    """Values of the nft JSON the way nft writes them."""
+    if isinstance(value, dict):
+        if "set" in value and isinstance(value["set"], list):
+            return "{" + ",".join(_nft_text(x) for x in value["set"]) + "}"
+        if "range" in value:
+            return "-".join(_nft_text(x) for x in value["range"])
+        if "prefix" in value:
+            return f"{value['prefix'].get('addr')}/{value['prefix'].get('len')}"
+        if "payload" in value:
+            p = value["payload"]
+            return f"{p['protocol']} {p['field']}" if "field" in p else json.dumps(p, sort_keys=True)
+        for kind in ("meta", "ct"):
+            if isinstance(value.get(kind), dict):
+                return f"{kind} {value[kind].get('key')}"
+        return json.dumps(value, sort_keys=True)
+    if isinstance(value, list):
+        return ",".join(_nft_text(x) for x in value)
+    return str(value)
+
 class NftablesEngine(FirewallEngine):
     name = "nftables"
 
@@ -44,127 +100,84 @@ class NftablesEngine(FirewallEngine):
         if rc != 0:
             raise RuntimeError(f"nft failed (rc={rc}): {e.strip()}")
         try:
-            data = json.loads(out)
-        except json.JSONDecodeError as ex:
+            items = json.loads(out).get("nftables", [])
+        except (json.JSONDecodeError, AttributeError) as ex:
             raise RuntimeError(f"nft JSON parse failed: {ex}") from ex
 
-        rules_by_tc: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
-        for item in data.get("nftables", []):
-            if "rule" not in item:
+        families: Dict[str, Tuple[dict, dict, dict]] = {}
+        for item in items:
+            kind = "chain" if "chain" in item else "rule" if "rule" in item else ""
+            if not kind:
                 continue
-            r     = item["rule"]
-            fam   = r.get("family", "ip")
-            table = r.get("table", "filter")
-            chain = r.get("chain", "INPUT")
-            parsed = self._parse_nft_expr(r.get("expr", []))
-            comment = r.get("comment")
-            parsed.update({
-                "engine":  self.name,
-                "family":  fam,
-                "table":   table,
-                "chain":   chain,
-                "handle":  r.get("handle"),
-                "comment": comment if isinstance(comment, str) else parsed.get("comment"),
-                "raw":     None,
-            })
-            rules_by_tc.setdefault((f"{fam}:{table}", chain), []).append(parsed)
+            obj = item[kind]
+            chains, hooks, policies = families.setdefault(obj.get("family", "ip"), ({}, {}, {}))
+            if kind == "chain":
+                key = (obj.get("table", "?"), obj.get("name", "?"))
+                chains.setdefault(key, [])
+                if obj.get("hook"):
+                    hooks[key] = _HOOKS.get(obj["hook"], "NONE")
+                    policies[key] = str(obj.get("policy", "accept")).upper()
+            else:
+                rule = self._parse_nft_expr(obj.get("expr", []), obj.get("comment"))
+                chains.setdefault((obj.get("table", "?"), obj.get("chain", "?")), []).append(rule)
+        return [c for fam, parts in families.items() for c in self._finish(fam, *parts)]
 
-        collected: List[CollectedRule] = []
-        for (ftable, chain), rr in rules_by_tc.items():
-            fam, table = ftable.split(":", 1)
-            for idx, rule in enumerate(rr, start=1):
-                cname = rule.get("chain") or chain
-                rid   = f"{fam}:{table}:{cname}:{idx}"
-                rule["position"]     = idx
-                rule["rule_id"]      = rid
-                rule["direction"]    = self._direction(cname)
-                rule["hash"]         = rule_hash(rule)
-                rule["natural_hash"] = natural_hash(rule)
-                collected.append(CollectedRule(rule_id=rid, rule=rule))
-        return collected
+    def _parse_nft_expr(self, expr: List[Any], comment: Optional[str] = None) -> Dict[str, Any]:
+        rule: Dict[str, Any] = dict.fromkeys(_FIELDS)
+        text: List[str] = []
 
-    def _parse_nft_expr(self, expr: List[Any]) -> Dict[str, Any]:
-        rule: Dict[str, Any] = {k: None for k in (
-            "action", "protocol", "src", "dst",
-            "sport", "dport", "interface_in", "interface_out",
-            "state", "ctstate", "icmp_type", "comment",
-        )}
-
-        def set_first(k: str, v: Any) -> None:
-            if v is not None and rule.get(k) is None:
-                rule[k] = v
+        def first(field: str, value: str) -> None:
+            if rule[field] is None:
+                rule[field] = value
 
         for e in expr:
-            if not isinstance(e, dict):
+            if not isinstance(e, dict) or not e:
                 continue
-
-            # — match expressions —
-            if "match" in e and isinstance(e["match"], dict):
-                m     = e["match"]
-                left  = m.get("left")
-                right = m.get("right")
-                if isinstance(left, dict):
-                    ct = left.get("ct")
-                    if ct == "state":
-                        rule["ctstate"] = (list(right) if isinstance(right, list)
-                                           else [right] if isinstance(right, str) else None)
-                    meta = left.get("meta")
-                    if meta == "iifname":
-                        set_first("interface_in",  right if isinstance(right, str) else None)
-                    if meta == "oifname":
-                        set_first("interface_out", right if isinstance(right, str) else None)
-                    if meta == "l4proto":
-                        set_first("protocol", str(right).lower() if right is not None else None)
-
-                    pl  = left.get("payload", {}) if isinstance(left.get("payload"), dict) else {}
-                    hdr = pl.get("protocol") if pl else left.get("payload")
-
-                    if hdr in ("tcp", "udp"):
-                        set_first("protocol", hdr)
-                        fld = pl.get("field") if pl else left.get("field")
-                        if fld == "dport":
-                            set_first("dport", str(right))
-                        if fld == "sport":
-                            set_first("sport", str(right))
-                    if hdr == "ip" or hdr == "ip6":
-                        fld = pl.get("field") if pl else left.get("field")
-                        if fld == "saddr":
-                            set_first("src", right if isinstance(right, str) else None)
-                        if fld == "daddr":
-                            set_first("dst", right if isinstance(right, str) else None)
-                    if hdr == "icmp" or hdr == "icmpv6":
-                        fld = pl.get("field") if pl else left.get("field")
-                        if fld == "type":
-                            set_first("icmp_type", str(right))
-
-            # — comment —
-            if "comment" in e and isinstance(e["comment"], str):
-                set_first("comment", e["comment"])
-
-            # — verdict —
-            if "verdict" in e and isinstance(e["verdict"], dict):
-                v = e["verdict"]
-                if "accept" in v:
-                    rule["action"] = "ACCEPT"
-                elif "drop" in v:
-                    rule["action"] = "DROP"
-                elif "reject" in v:
-                    rule["action"] = "REJECT"
-                elif "return" in v:
-                    rule["action"] = "RETURN"
-                elif "goto" in v:
-                    rule["action"] = f"GOTO:{v['goto']}"
-                elif "jump" in v:
-                    rule["action"] = f"JUMP:{v['jump']}"
-
-            # — log —
-            if "log" in e:
-                rule.setdefault("action", "LOG")
-
+            kind, body = next(iter(e.items()))
+            if kind == "match":
+                left, right, op = body.get("left"), body.get("right"), body.get("op", "==")
+                name, value = _nft_text(left), _nft_text(right)
+                text.append(f"{name} {'' if op in ('==', 'in') else op + ' '}{value}")
+                seen = ("!" if op == "!=" else "" if op in ("==", "in") else op) + value
+                proto, _, field = name.partition(" ")
+                if name in ("meta iifname", "meta iif"):
+                    first("interface_in", seen)
+                elif name in ("meta oifname", "meta oif"):
+                    first("interface_out", seen)
+                elif name in ("meta l4proto", "ip protocol", "ip6 nexthdr"):
+                    first("protocol", seen)
+                elif name == "ct state":
+                    rule["ctstate"] = (["!"] if op == "!=" else []) + sorted(value.strip("{}").split(","))
+                elif field in ("dport", "sport"):
+                    if proto != "th":
+                        first("protocol", proto)
+                    first(field, seen)
+                elif proto in ("ip", "ip6") and field in ("saddr", "daddr"):
+                    first("src" if field == "saddr" else "dst", seen)
+                elif proto in ("icmp", "icmpv6") and field == "type":
+                    first("protocol", proto)
+                    first("icmp_type", seen)
+            elif kind == "counter":
+                text.append("counter")          # its numbers change with every packet
+            elif kind in ("accept", "drop", "reject", "return", "queue", "masquerade", "redirect", "dnat", "snat", "tproxy"):
+                rule["action"] = kind.upper()
+                text.append(kind + (f" {_nft_text(body)}" if body else ""))
+            elif kind in ("jump", "goto"):
+                rule["action"] = f"{kind.upper()}:{body.get('target')}"
+                text.append(f"{kind} {body.get('target')}")
+            elif kind == "xt":                  # written by iptables; nft cannot say what it is
+                text.append(f"xt {_nft_text(body)}")
+            else:
+                text.append(kind + (f" {_nft_text(body)}" if body else ""))
+        if rule["action"] is None:
+            rule["action"] = "LOG" if any("log" in e for e in expr if isinstance(e, dict)) else "CONTINUE"
+        if comment:
+            rule["comment"] = comment
+            text.append(f'comment "{comment}"')
+        rule["text"] = " ".join(text)
         return rule
 
-
-# ─── iptables ────────────────────────────────────────────────
+# ─── iptables ──
 class IptablesEngine(FirewallEngine):
     name = "iptables"
     _save_cmd = "iptables-save"
@@ -178,108 +191,81 @@ class IptablesEngine(FirewallEngine):
         rc, out, e = run_cmd([self._save_cmd])
         if rc != 0:
             raise RuntimeError(f"{self._save_cmd} failed (rc={rc}): {e.strip()}")
-
-        table: Optional[str] = None
-        rules_by_tc: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
-
-        for ln in (l.strip() for l in out.splitlines() if l.strip()):
+        table = ""
+        chains: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        hooks: Dict[Tuple[str, str], str] = {}
+        policies: Dict[Tuple[str, str], str] = {}
+        for ln in (l.strip() for l in out.splitlines()):
             if ln.startswith("*"):
-                table = ln[1:].strip()
-                continue
-            if ln.startswith("COMMIT"):
-                table = None
-                continue
-            if not table or not ln.startswith("-A "):
-                continue
-            r = self._parse_line(ln)
-            chain = r.get("chain", "INPUT") or "INPUT"
-            r.update({
-                "engine": self.name,
-                "family": self._family,
-                "table":  table,
-                "chain":  chain,
-                "raw":    ln,
-            })
-            rules_by_tc.setdefault((f"{self._family}:{table}", chain), []).append(r)
-
-        collected: List[CollectedRule] = []
-        for (ftable, chain), rr in rules_by_tc.items():
-            fam, tbl = ftable.split(":", 1)
-            for idx, rule in enumerate(rr, start=1):
-                cname = rule.get("chain") or chain
-                rid   = f"{fam}:{tbl}:{cname}:{idx}"
-                rule["position"]     = idx
-                rule["rule_id"]      = rid
-                rule["direction"]    = self._direction(cname)
-                rule["hash"]         = rule_hash(rule)
-                rule["natural_hash"] = natural_hash(rule)
-                collected.append(CollectedRule(rule_id=rid, rule=rule))
-        return collected
+                table = ln[1:]
+            elif ln.startswith(":") and table:
+                name, policy = ln[1:].split()[:2]
+                chains[(table, name)] = []
+                if policy != "-":
+                    hooks[(table, name)]    = _HOOKS.get(name.lower(), "NONE")
+                    policies[(table, name)] = policy
+            elif ln.startswith("-A ") and table:
+                rule = self._parse_line(ln)
+                own = [n for t, n in chains if t == table]
+                if rule["action"] in own:       # a chain, not a verdict
+                    rule["action"] = f"JUMP:{rule['action']}"
+                chains.setdefault((table, rule.pop("chain")), []).append(rule)
+        return self._finish(self._family, chains, hooks, policies)
 
     def _parse_line(self, ln: str) -> Dict[str, Any]:
-        tokens = ln.split()
-        rule: Dict[str, Any] = {k: None for k in (
-            "action", "protocol", "src", "dst", "sport", "dport",
-            "interface_in", "interface_out", "state", "ctstate",
-            "icmp_type", "comment", "chain",
-        )}
-        PAIRS: Dict[str, str] = {
-            "-A": "chain", "-p": "protocol", "-s": "src", "-d": "dst",
-            "-i": "interface_in", "-o": "interface_out",
-            "--dport": "dport", "--destination-port": "dport",
-            "--sport": "sport", "--source-port": "sport",
-            "--icmp-type": "icmp_type", "--comment": "comment",
-            "-j": "_jump", "--to-destination": "_nat_dst",
+        try:
+            tokens = shlex.split(ln)
+        except ValueError:
+            tokens = ln.split()
+        rule: Dict[str, Any] = {**dict.fromkeys(_FIELDS), "chain": tokens[1]}
+        single = {
+            "-p": "protocol", "-s": "src", "-d": "dst", "-i": "interface_in", "-o": "interface_out",
+            "--dport": "dport", "--dports": "dport", "--ports": "dport", "--sport": "sport", "--sports": "sport",
+            "--icmp-type": "icmp_type", "--icmpv6-type": "icmp_type", "--comment": "comment",
         }
-        STATE_FLAGS: Dict[str, str] = {
-            "--state": "state", "--ctstate": "ctstate",
-        }
-        i = 0
+        negated = False
+        i = 2
         while i < len(tokens):
             t = tokens[i]
-            if t in PAIRS and i + 1 < len(tokens):
-                val = tokens[i + 1]
-                key = PAIRS[t]
-                if key == "_jump":
-                    rule["action"] = val.upper()
-                elif key == "_nat_dst":
-                    pass  # NAT target destination — skip
-                elif key == "protocol":
-                    rule[key] = val.lower()
-                elif key == "src" and val.startswith("!"):
-                    rule[key] = "!" + val[1:]
-                elif key == "dst" and val.startswith("!"):
-                    rule[key] = "!" + val[1:]
-                else:
-                    rule[key] = val
-                i += 2
-                continue
-            if t in STATE_FLAGS and i + 1 < len(tokens):
-                rule[STATE_FLAGS[t]] = [x.strip() for x in tokens[i + 1].split(",") if x.strip()]
-                i += 2
-                continue
-            if t == "--multiport" and i + 2 < len(tokens):
-                # --multiport --dports 80,443
+            value = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if t == "!":
+                negated = True
                 i += 1
                 continue
-            i += 1
-        if rule["action"] is None:
-            rule["action"] = "UNKNOWN"
+            sign = "!" if negated else ""
+            negated = False
+            if t in single:
+                rule[single[t]] = sign + value
+                i += 2
+            elif t in ("--state", "--ctstate"):
+                rule[t[2:]] = ([sign] if sign else []) + sorted(x for x in value.split(",") if x)
+                i += 2
+            elif t in ("-j", "-g"):
+                rule["action"] = value if t == "-j" else f"GOTO:{value}"
+                i += 2
+            else:
+                i += 1
+        rule["action"] = rule["action"] or "CONTINUE"
+        rule["text"]   = ln.split(" ", 2)[2] if ln.count(" ") > 1 else ""
         return rule
 
-
-# ─── ip6tables ───────────────────────────────────────────────
+# ─── ip6tables ──
 class Ip6tablesEngine(IptablesEngine):
     name     = "ip6tables"
     _save_cmd = "ip6tables-save"
     _family   = "ip6"
 
+class BothIptablesEngine(FirewallEngine):
+    """IPv4 and IPv6 rules are separate; looking at one only would miss the other."""
+    name = "iptables+ip6tables"
+
     def available(self) -> bool:
-        rc, _, _ = run_cmd([self._save_cmd, "-t", "filter"])
-        return rc == 0
+        return IptablesEngine().available() and Ip6tablesEngine().available()
 
+    def collect(self) -> List[CollectedRule]:
+        return IptablesEngine().collect() + Ip6tablesEngine().collect()
 
-# ─── UFW ─────────────────────────────────────────────────────
+# ─── UFW ──
 class UfwEngine(FirewallEngine):
     name = "ufw"
 
@@ -291,66 +277,61 @@ class UfwEngine(FirewallEngine):
         rc, out, e = run_cmd(["ufw", "status", "verbose"])
         if rc != 0:
             raise RuntimeError(f"ufw status failed (rc={rc}): {e.strip()}")
+        return self.parse(out)
 
-        collected: List[CollectedRule] = []
-        idx = 0
-        # Simple line-by-line parse of ufw verbose output
+    def parse(self, out: str) -> List[CollectedRule]:
+        names    = {"incoming": "INPUT", "outgoing": "OUTPUT", "routed": "FORWARD"}
+        hooks    = {("filter", c): _HOOKS[c.lower()] for c in names.values()}
+        policies: Dict[Tuple[str, str], str] = {}
+        parts: Dict[str, Dict[Tuple[str, str], List[Dict[str, Any]]]] = {"ip": {}, "ip6": {}}
+        if re.search(r"^Status: inactive", out, re.M):
+            policies = {("filter", c): "ACCEPT" for c in names.values()}
         for ln in out.splitlines():
-            ln = ln.strip()
-            if not ln or ln.startswith("Status") or ln.startswith("Logging") \
-                    or ln.startswith("Default") or ln.startswith("New profiles") \
-                    or ln.startswith("To") or ln.startswith("--"):
+            if ln.startswith("Default:"):
+                for action, way in re.findall(r"(\w+) \((\w+)\)", ln):
+                    if way in names and action != "disabled":
+                        policies[("filter", names[way])] = {"allow": "ACCEPT", "deny": "DROP"}.get(action, action.upper())
                 continue
-            rule = self._parse_ufw_line(ln, idx)
+            rule = self._parse_ufw_line(ln.strip())
             if rule:
-                idx += 1
-                cname = rule.get("chain", "INPUT")
-                rid   = f"ip:filter:{cname}:{idx}"
-                rule["position"]     = idx
-                rule["rule_id"]      = rid
-                rule["direction"]    = self._direction(cname)
-                rule["hash"]         = rule_hash(rule)
-                rule["natural_hash"] = natural_hash(rule)
-                collected.append(CollectedRule(rule_id=rid, rule=rule))
-        return collected
+                parts[rule.pop("_family")].setdefault(("filter", rule.pop("chain")), []).append(rule)
+        return self._finish("ip", parts["ip"], hooks, policies) + (self._finish("ip6", parts["ip6"], hooks, {}) if parts["ip6"] else [])
 
-    def _parse_ufw_line(self, ln: str, idx: int) -> Optional[Dict[str, Any]]:
-        rule: Dict[str, Any] = {
-            "engine": self.name, "family": "ip", "table": "filter",
-            "chain": "INPUT", "raw": ln,
-            "action": None, "protocol": None, "src": None, "dst": None,
-            "sport": None, "dport": None, "interface_in": None,
-            "interface_out": None, "state": None, "ctstate": None,
-            "icmp_type": None, "comment": None,
-        }
-        # UFW lines: "22/tcp   ALLOW IN    Anywhere"
-        m = re.match(
-            r"^(\S+)\s+(ALLOW|DENY|REJECT|LIMIT)\s*(IN|OUT|FWD)?\s*(.*)$",
-            ln, re.IGNORECASE
-        )
+    @staticmethod
+    def _side(text: str) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+        """(address, port, protocol, interface) of "10.0.0.1 22/tcp (v6) on eth0"."""
+        m = re.search(r" on (\S+)$", text)
+        iface = m.group(1) if m else None
+        text  = (text[:m.start()] if m else text).replace("(v6)", "").strip()
+        address = port = proto = None
+        for word in text.split():
+            if word.lower() == "anywhere":
+                continue
+            m = re.fullmatch(r"(\d+(?:[:,]\d+)*)(?:/(\w+))?", word)
+            if m:
+                port, proto = m.group(1), m.group(2) or proto
+            elif re.match(r"[0-9a-fA-F:.]+(?:/\d+)?(?:/\w+)?$", word) and (":" in word or "." in word):
+                m = re.match(r"(.*?)(?:/(tcp|udp|\w*[a-z]\w*))?$", word)
+                address, proto = m.group(1), m.group(2) or proto
+            else:                               # the name of an application profile
+                port = f"{port} {word}" if port else word
+        return address, port, proto, iface
+
+    def _parse_ufw_line(self, ln: str) -> Optional[Dict[str, Any]]:
+        # UFW lines: "22/tcp (v6)   ALLOW IN    Anywhere (v6)   # comment"
+        m = re.match(r"^(.+?)\s+(ALLOW|DENY|REJECT|LIMIT)(?:\s+(IN|OUT|FWD))?\s+(.+?)(?:\s+#\s*(.*))?$", ln)
         if not m:
             return None
-        port_proto, action, direction, rest = m.groups()
-        rule["action"] = action.upper()
-        if direction:
-            d = direction.upper()
-            rule["chain"] = "INPUT" if d == "IN" else "OUTPUT" if d == "OUT" else "FORWARD"
-        # port/protocol
-        if "/" in port_proto:
-            parts = port_proto.split("/", 1)
-            p = parse_port_int(parts[0])
-            if p:
-                rule["dport"] = str(p)
-            rule["protocol"] = parts[1].lower()
-        elif port_proto.isdigit():
-            rule["dport"] = port_proto
-        elif port_proto.lower() not in ("anywhere",):
-            rule["protocol"] = port_proto.lower()
-        rest = rest.strip()
-        if rest and rest.lower() != "anywhere":
-            rule["src"] = rest.split()[0]
+        to, action, way, source, comment = m.groups()
+        rule: Dict[str, Any] = {**dict.fromkeys(_FIELDS), "action": action, "comment": comment, "text": re.sub(r"\s+", " ", ln)}
+        dst, dport, proto, d_if = self._side(to)
+        src, sport, proto2, s_if = self._side(re.sub(r"\s*\((?:log|log-all)\)$", "", source))
+        rule.update({"dst": dst, "dport": dport, "protocol": proto or proto2, "src": src, "sport": sport})
+        way = way or "IN"
+        rule["interface_in"], rule["interface_out"] = {"IN": (d_if, None), "OUT": (None, s_if or d_if), "FWD": (s_if, d_if)}[way]
+        rule["chain"]   = {"IN": "INPUT", "OUT": "OUTPUT", "FWD": "FORWARD"}[way]
+        rule["_family"] = "ip6" if "(v6)" in ln else "ip"
         return rule
-
 
 # ─── Engine picker ───────────────────────────────────────────
 ENGINES: Dict[str, type] = {
@@ -359,6 +340,7 @@ ENGINES: Dict[str, type] = {
     "iptables":  IptablesEngine,
     "ip6tables": Ip6tablesEngine,
     "ufw":       UfwEngine,
+    "iptables+ip6tables": BothIptablesEngine,
 }
 
 def pick_engine(preferred: str) -> FirewallEngine:
@@ -374,7 +356,7 @@ def pick_engine(preferred: str) -> FirewallEngine:
         return eng
 
     if preferred == "auto":
-        for cls in (NftablesEngine, IptablesEngine, Ip6tablesEngine, UfwEngine):
+        for cls in (NftablesEngine, BothIptablesEngine, IptablesEngine, Ip6tablesEngine, UfwEngine):
             e = cls()
             if e.available():
                 return e

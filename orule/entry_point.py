@@ -3,52 +3,41 @@ from __future__ import annotations
 import signal
 import sys
 
+from .cli import _handle_sigterm, build_arg_parser, run_cli
 from .colours import C, color
-from .ui import err
-from .logging_setup import _logger, _setup_logging
-from .cli import build_arg_parser, run_cli, _handle_sigterm
+from .interrupt import single_interrupt
+from .logging_setup import _setup_logging
 from .menu import main_menu
+from .report import EXPORT_FORMATS
+from .sysutil import use_dir
 
-
-def main():
-    signal.signal(signal.SIGINT,
-                  lambda s, f: (
-                      print(color("\n\n  [!]", C.ORANGE) +
-                            color(" Interrupted — owlsec.org  🦉\n", C.YELLOW)),
-                      sys.exit(0)
-                  ))
+def main() -> None:
+    parser = build_arg_parser()
+    args   = parser.parse_args()
+    act    = args.audit or args.watch is not None
+    if args.watch is not None and args.watch < 1:
+        parser.error("--watch needs a number of seconds above 0")
+    if args.export:
+        if not act:
+            parser.error("--export needs --audit or --watch")
+        fmt, _, path = args.export.partition(":")
+        if fmt not in EXPORT_FORMATS or not path:
+            parser.error(f"--export must be FORMAT:PATH with {', '.join(EXPORT_FORMATS)}, e.g. csv:/tmp/out.csv")
+        args.export = (fmt, path)
+    if args.dir:
+        use_dir(args.dir)
     signal.signal(signal.SIGTERM, _handle_sigterm)
-
-    # If any CLI flags are passed → non-interactive mode
-    _parser = build_arg_parser()
-    _args = _parser.parse_args()
-
-    _has_cli = any([
-        _args.audit, _args.watch is not None,
-        _args.baseline, _args.reset, _args.summary,
-        getattr(_args, "diff_snaps", None),
-        getattr(_args, "high_risk", False),
-        getattr(_args, "html", None),
-    ])
-
-    _setup_logging(verbose=_args.verbose, syslog=_args.syslog)
-
+    single_interrupt()
+    _setup_logging(verbose=args.verbose, syslog=args.syslog)
     try:
-        if _has_cli:
-            run_cli(_args)
-        else:
-            main_menu()
-    except KeyboardInterrupt:
-        print(color("\n\n  [✔] Terminated — owlsec.org  🦉\n", C.YELLOW))
+        if act or args.baseline or args.reset or args.summary or args.diff_snaps or args.high_risk or args.html:
+            sys.exit(run_cli(args))
+        main_menu()
     except EOFError:
         print(color("\n\n  [✔] Goodbye — owlsec.org  🦉\n", C.GREEN))
-        sys.exit(0)
-    except SystemExit as e:
-        code = e.code
-        if isinstance(code, int) and code not in (0, 1, 2):
-            err(str(code))
-        sys.exit(code if isinstance(code, int) else 0)
-    except Exception as e:
-        print(color(f"\n  [✘] Fatal error: {e}", C.RED))
-        _logger.exception("Fatal unhandled exception")
-        sys.exit(1)
+    except KeyboardInterrupt:
+        print(color("\n\n  [!] Interrupted — owlsec.org  🦉\n", C.YELLOW))
+        sys.exit(130)
+
+if __name__ == "__main__":
+    main()

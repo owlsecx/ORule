@@ -23,7 +23,7 @@ def main_menu() -> None:
             ("3", "Create Baseline      ", "Capture current rules as baseline",       C.CYAN),
             ("4", "Reset Baseline       ", "Delete existing baseline",                C.ORANGE),
             ("5", "View Baseline        ", "Summary + integrity check",               C.CYAN),
-            ("6", "Export Report        ", "Export JSONL → CSV/text/jsonl",           C.BLUE),
+            ("6", "Export Report        ", "Event log as CSV, text, JSONL or HTML",           C.BLUE),
             ("7", "Snapshot Management  ", "List / prune snapshot archive",           C.MAGENTA),
             ("8", "Diff Snapshots       ", "Compare two saved snapshot JSON files",   C.YELLOW),
             ("9", "High-Risk Ports      ", "Flag any/any ACCEPT on sensitive ports",  C.RED),
@@ -40,15 +40,11 @@ def main_menu() -> None:
         print()
         print(color("─" * 66, C.CYAN))
 
-        try:
-            choice = input(color("\n  [»] Select option: ", C.YELLOW)).strip().upper()
-        except (EOFError, KeyboardInterrupt):
-            print(color("\n\n  [✔] Goodbye — owlsec.org  🦉\n", C.GREEN))
-            sys.exit(0)
+        choice = input(color("\n  [»] Select option: ", C.YELLOW)).strip().upper()
 
         dispatch: Dict[str, Any] = {
             "0": None,
-            "H": lambda: (clear(), banner(), show_help(), pause()),
+            "H": lambda: (clear(), banner(), show_help()),
             "1": module_single_audit,
             "2": module_continuous,
             "3": module_create_baseline,

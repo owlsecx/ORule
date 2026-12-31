@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Dict
 
 APP_NAME = "ORule"
-VERSION = "v1.0"
+VERSION = "2.0.0"
 
 DEFAULT_BASELINE  = "orule_baseline.json"
 DEFAULT_LOG_TEXT  = "orule_changes.log"
@@ -21,16 +21,6 @@ SENSITIVE_PORTS = frozenset({
 
 HIGH_RISK_TABLES = frozenset({"nat", "mangle", "raw", "security"})
 
-CHAIN_RISK: Dict[str, int] = {
-    "INPUT":       30, "OUTPUT":      10, "FORWARD":     40,
-    "PREROUTING":  25, "POSTROUTING": 25, "DOCKER-USER": 35,
-}
-
-ACTION_RISK: Dict[str, int] = {
-    "ACCEPT": 20, "ALLOW": 20, "PASS": 20,
-    "DROP":  -10, "REJECT": -5, "DENY": -10,
-}
-
 LEVEL_RANK: Dict[str, int] = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
 
 # ═══════════════════════════════════════════════════════════════
@@ -46,4 +36,4 @@ def safe_export_path(path: str) -> Path:
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
 
-HIGH_RISK_PORTS = {21, 22, 23, 25, 53, 110, 135, 139, 143, 445, 1433, 1521, 3306, 3389, 5432, 5900, 6379, 27017}
+HIGH_RISK_PORTS = frozenset({21, 22, 23, 25, 53, 110, 135, 139, 143, 445, 1433, 1521, 3306, 3389, 5432, 5900, 6379, 27017})

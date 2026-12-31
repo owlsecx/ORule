@@ -16,8 +16,8 @@ def _setup_logging(verbose: bool = False, syslog: bool = False) -> None:
             h = SysLogHandler(address="/dev/log")
             h.setFormatter(logging.Formatter("ORule[%(process)d]: %(levelname)s %(message)s"))
             handlers.append(h)
-        except Exception:
-            pass  # /dev/log not available — skip silently
+        except OSError as ex:
+            print(f"  [!] syslog is not reachable: {ex}", file=sys.stderr)
 
     if verbose:
         sh = logging.StreamHandler(sys.stderr)
@@ -25,4 +25,4 @@ def _setup_logging(verbose: bool = False, syslog: bool = False) -> None:
                                           datefmt="%H:%M:%S"))
         handlers.append(sh)
 
-    logging.basicConfig(level=level, handlers=handlers or [logging.NullHandler()])
+    logging.basicConfig(level=level, handlers=handlers or [logging.NullHandler()], force=True)

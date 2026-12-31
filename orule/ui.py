@@ -1,21 +1,22 @@
 from __future__ import annotations
 
-import os
 from datetime import datetime, timezone
 from typing import Any, Dict
 
 from .colours import C, _COLOR_ENABLED, color
 from .logging_setup import _logger
+from .risk import level_of
+
+def plain(text: Any) -> str:
+    """Comments in rules may hold characters that change the terminal."""
+    return "".join(ch if ch.isprintable() else "?" for ch in str(text))
 
 def clear() -> None:
     if _COLOR_ENABLED:
-        os.system("cls" if os.name == "nt" else "clear")
+        print("\033[H\033[2J\033[3J", end="", flush=True)
 
 def pause() -> None:
-    try:
-        input(color("\n  [↩] Press Enter to continue...", C.YELLOW))
-    except (EOFError, KeyboardInterrupt):
-        pass
+    input(color("\n  [↩] Press Enter to continue...", C.YELLOW))
 
 def print_header(title: str) -> None:
     print()
@@ -80,9 +81,5 @@ def risk_bar(score: int, width: int = 20) -> str:
     score  = max(0, min(100, score))
     filled = int((score / 100) * width)
     empty  = width - filled
-    clr    = risk_color(
-        "CRITICAL" if score >= 80 else
-        "HIGH"     if score >= 60 else
-        "MEDIUM"   if score >= 40 else "LOW"
-    )
+    clr    = risk_color(level_of(score))
     return color("█" * filled, clr) + color("░" * empty, C.DIM)
